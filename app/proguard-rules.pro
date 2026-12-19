@@ -1,0 +1,3 @@
+-dontwarn javax.annotation.**
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute ""
