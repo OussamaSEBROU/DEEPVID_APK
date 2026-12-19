@@ -7,8 +7,11 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import java.io.File
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -23,6 +26,7 @@ data class Clip(
     val height: Int,
     val rotation: Int,
     val signature: String,
+    val csd: Int,
     val id: Long = System.nanoTime()
 )
 
@@ -40,6 +44,9 @@ object Engine {
             var h = 0
             var rot = 0
             var dur = 0L
+            var sr = 0
+            var ch = 0
+            var csd = 0
             for (i in 0 until ex.trackCount) {
                 val f = ex.getTrackFormat(i)
                 val m = f.getString(MediaFormat.KEY_MIME) ?: continue
@@ -49,8 +56,16 @@ object Engine {
                     w = f.getInteger(MediaFormat.KEY_WIDTH)
                     h = f.getInteger(MediaFormat.KEY_HEIGHT)
                     if (f.containsKey(MediaFormat.KEY_ROTATION)) rot = f.getInteger(MediaFormat.KEY_ROTATION)
+                    for (k in listOf("csd-0", "csd-1")) {
+                        val bb = f.getByteBuffer(k) ?: continue
+                        val a = ByteArray(bb.remaining())
+                        bb.duplicate().get(a)
+                        csd = 31 * csd + a.contentHashCode()
+                    }
                 } else if (m.startsWith("audio/") && am == null) {
                     am = m
+                    if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sr = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) ch = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                 }
             }
             if (vm == null || dur <= 0) return null
@@ -64,7 +79,7 @@ object Engine {
                     if (s >= 0) size = c.getLong(s)
                 }
             }
-            return Clip(uri, name, size, dur, w, h, rot, "$vm|$w|$h|$rot|$am")
+            return Clip(uri, name, size, dur, w, h, rot, "$vm|$w|$h|$rot|$am|$sr|$ch", csd)
         } catch (e: Exception) {
             return null
         } finally {
@@ -72,8 +87,8 @@ object Engine {
         }
     }
 
-    fun merge(ctx: Context, clips: List<Clip>, onProgress: (Float) -> Unit): Uri {
-        cancelled = false
+    fun merge(ctx: Context, clips: List<Clip>, viaCache: Boolean, onProgress: (Float) -> Unit): Uri {
+        checkSpace(clips, viaCache)
         val resolver = ctx.contentResolver
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
@@ -84,16 +99,31 @@ object Engine {
         }
         val out = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
             ?: error("Cannot create the output file")
+        var tmp: File? = null
         try {
-            val pfd = resolver.openFileDescriptor(out, "rw") ?: error("Cannot open the output file")
-            pfd.use {
-                val mx = MediaMuxer(it.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                try {
-                    writeAll(ctx, clips, mx, onProgress)
-                } finally {
-                    try {
-                        mx.release()
-                    } catch (_: Exception) {
+            if (!viaCache) {
+                val pfd = resolver.openFileDescriptor(out, "rw") ?: error("Cannot open the output file")
+                pfd.use {
+                    mux(ctx, clips, MediaMuxer(it.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4), onProgress, 1f)
+                }
+            } else {
+                val f = File(ctx.cacheDir, "merge-${System.nanoTime()}.mp4")
+                tmp = f
+                mux(ctx, clips, MediaMuxer(f.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4), onProgress, 0.9f)
+                val total = f.length().coerceAtLeast(1L)
+                var done = 0L
+                val sink = resolver.openOutputStream(out) ?: error("Cannot open the output file")
+                f.inputStream().use { input ->
+                    sink.use { o ->
+                        val b = ByteArray(1 shl 20)
+                        while (true) {
+                            if (cancelled) throw InterruptedException("Cancelled")
+                            val r = input.read(b)
+                            if (r < 0) break
+                            o.write(b, 0, r)
+                            done += r
+                            onProgress(0.9f + 0.1f * done / total)
+                        }
                     }
                 }
             }
@@ -102,18 +132,40 @@ object Engine {
             resolver.update(out, values, null, null)
             return out
         } catch (e: Throwable) {
-            resolver.delete(out, null, null)
+            runCatching { resolver.delete(out, null, null) }
             throw e
+        } finally {
+            tmp?.delete()
+        }
+    }
+
+    private fun checkSpace(clips: List<Clip>, viaCache: Boolean) {
+        val factor = if (viaCache) 2.0 else 1.0
+        val need = (clips.sumOf { it.size } * factor * 1.05).toLong() + (16L shl 20)
+        val free = runCatching { StatFs(Environment.getExternalStorageDirectory().path).availableBytes }.getOrDefault(Long.MAX_VALUE)
+        if (free < need) error("Not enough free storage. About ${bytes(need)} is needed, ${bytes(free)} is available.")
+    }
+
+    private fun mux(ctx: Context, clips: List<Clip>, mx: MediaMuxer, onProgress: (Float) -> Unit, scale: Float) {
+        try {
+            writeAll(ctx, clips, mx) { onProgress(it * scale) }
+            mx.stop()
+        } finally {
+            try {
+                mx.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
     private fun writeAll(ctx: Context, clips: List<Clip>, mx: MediaMuxer, onProgress: (Float) -> Unit) {
         val total = clips.sumOf { it.durationUs }.coerceAtLeast(1L)
-        val buf = ByteBuffer.allocateDirect(8 shl 20)
+        var buf = ByteBuffer.allocateDirect(4 shl 20)
         val info = MediaCodec.BufferInfo()
         var offset = 0L
         var vDst = -1
         var aDst = -1
+        var lastAudio = -1L
         var lastReported = -1f
         for ((index, clip) in clips.withIndex()) {
             val ex = MediaExtractor()
@@ -134,29 +186,59 @@ object Engine {
                     mx.start()
                 }
                 ex.selectTrack(vSrc)
-                if (aSrc >= 0 && aDst >= 0) ex.selectTrack(aSrc)
+                val withAudio = aSrc >= 0 && aDst >= 0
+                if (withAudio) ex.selectTrack(aSrc)
+                val base = maxOf(0L, ex.sampleTime)
+                var maxPts = offset
+                var vMin = Long.MAX_VALUE
+                var vMax = Long.MIN_VALUE
+                var vCount = 0
                 while (true) {
                     if (cancelled) throw InterruptedException("Cancelled")
+                    val size = ex.sampleSize
+                    if (size < 0) break
+                    if (size > buf.capacity()) buf = ByteBuffer.allocateDirect(size.toInt() + (1 shl 20))
                     buf.clear()
                     val n = ex.readSampleData(buf, 0)
                     if (n < 0) break
-                    val track = ex.sampleTrackIndex
-                    val dst = if (track == vSrc) vDst else aDst
+                    val isVideo = ex.sampleTrackIndex == vSrc
                     val time = ex.sampleTime
+                    if (n == 0) {
+                        ex.advance()
+                        continue
+                    }
+                    var pts = maxOf(0L, time - base) + offset
+                    if (!isVideo) {
+                        if (pts <= lastAudio) pts = lastAudio + 1
+                        lastAudio = pts
+                    }
                     val key = (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
-                    info.set(0, n, time + offset, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-                    mx.writeSampleData(dst, buf, info)
-                    val p = ((offset + time).toFloat() / total).coerceIn(0f, 1f)
+                    info.set(0, n, pts, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                    try {
+                        mx.writeSampleData(if (isVideo) vDst else aDst, buf, info)
+                    } catch (e: Exception) {
+                        throw IllegalStateException(
+                            "Write failed in clip ${index + 1} at ${dur(time)} (${if (isVideo) "video" else "audio"}, $n bytes)", e
+                        )
+                    }
+                    if (pts > maxPts) maxPts = pts
+                    if (isVideo) {
+                        if (pts < vMin) vMin = pts
+                        if (pts > vMax) vMax = pts
+                        vCount++
+                    }
+                    val p = (pts.toFloat() / total).coerceIn(0f, 1f)
                     if (p - lastReported >= 0.002f) {
                         lastReported = p
                         onProgress(p)
                     }
                     ex.advance()
                 }
+                val gap = if (vCount > 1) ((vMax - vMin) / (vCount - 1)).coerceIn(1L, 1_000_000L) else 33_333L
+                offset = maxPts + gap
             } finally {
                 ex.release()
             }
-            offset += clip.durationUs
         }
     }
 }
