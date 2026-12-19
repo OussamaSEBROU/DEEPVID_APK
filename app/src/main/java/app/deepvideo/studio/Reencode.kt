@@ -32,6 +32,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Visual looks applied on the GPU while re-encoding. Key "none" means no effect. */
 val LOOKS = listOf(
@@ -86,12 +88,14 @@ object Reencode {
         val tmp = File(ctx.cacheDir, "reencode-${System.nanoTime()}.mp4")
         val main = Handler(Looper.getMainLooper())
         val latch = CountDownLatch(1)
-        var failure: Throwable? = null
-        var transformer: Transformer? = null
+        val finished = AtomicBoolean(false)
+        val failure = AtomicReference<Throwable?>(null)
+        val active = AtomicReference<Transformer?>(null)
 
+        // Transformer must be created, started, queried and cancelled on one looper thread (main).
         main.post {
             try {
-                transformer = Transformer.Builder(ctx)
+                val t = Transformer.Builder(ctx)
                     .setVideoMimeType(MimeTypes.VIDEO_H264)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .addListener(object : Transformer.Listener {
@@ -100,33 +104,38 @@ object Reencode {
                         }
 
                         override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                            failure = exportException
+                            failure.set(exportException)
                             latch.countDown()
                         }
                     })
                     .build()
-                transformer!!.start(composition, tmp.absolutePath)
+                active.set(t)
+                t.start(composition, tmp.absolutePath)
             } catch (e: Throwable) {
-                failure = e
+                failure.set(e)
                 latch.countDown()
             }
         }
 
-        val holder = ProgressHolder()
+        val progress = ProgressHolder()
         try {
             while (!latch.await(300, TimeUnit.MILLISECONDS)) {
                 if (Engine.cancelled) {
-                    main.post { transformer?.cancel() }
+                    main.post { runCatching { active.get()?.cancel() } }
                     throw InterruptedException("Cancelled")
                 }
                 main.post {
-                    val t = transformer ?: return@post
-                    if (t.getProgress(holder) != Transformer.PROGRESS_STATE_NOT_STARTED) {
-                        onProgress(holder.progress / 100f * 0.9f)
+                    if (finished.get()) return@post
+                    val t = active.get() ?: return@post
+                    try {
+                        if (t.getProgress(progress) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                            onProgress((progress.progress / 100f).coerceIn(0f, 1f) * 0.9f)
+                        }
+                    } catch (_: Throwable) {
                     }
                 }
             }
-            failure?.let { throw it }
+            failure.get()?.let { throw it }
 
             val resolver = ctx.contentResolver
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -164,6 +173,7 @@ object Reencode {
                 throw e
             }
         } finally {
+            finished.set(true)
             tmp.delete()
         }
     }
