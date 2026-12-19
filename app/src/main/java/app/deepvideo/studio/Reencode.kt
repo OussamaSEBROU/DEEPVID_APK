@@ -80,7 +80,7 @@ object Reencode {
                 .setEffects(Effects(emptyList<AudioProcessor>(), videoEffects))
                 .build()
         }
-        val sequence = EditedMediaItemSequence.Builder().apply { items.forEach { addItem(it) } }.build()
+        val sequence = EditedMediaItemSequence(items)
         val composition = Composition.Builder(sequence).build()
 
         val tmp = File(ctx.cacheDir, "reencode-${System.nanoTime()}.mp4")
