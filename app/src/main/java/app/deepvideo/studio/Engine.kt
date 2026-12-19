@@ -88,7 +88,7 @@ object Engine {
     }
 
     fun merge(ctx: Context, clips: List<Clip>, viaCache: Boolean, onProgress: (Float) -> Unit): Uri {
-        checkSpace(clips, viaCache)
+        checkSpace(ctx, clips, viaCache)
         val resolver = ctx.contentResolver
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
@@ -139,11 +139,20 @@ object Engine {
         }
     }
 
-    private fun checkSpace(clips: List<Clip>, viaCache: Boolean) {
-        val factor = if (viaCache) 2.0 else 1.0
-        val need = (clips.sumOf { it.size } * factor * 1.05).toLong() + (16L shl 20)
-        val free = runCatching { StatFs(Environment.getExternalStorageDirectory().path).availableBytes }.getOrDefault(Long.MAX_VALUE)
-        if (free < need) error("Not enough free storage. About ${bytes(need)} is needed, ${bytes(free)} is available.")
+    /**
+     * Fails early, with a readable note, when the phone cannot hold the job.
+     * Lossless direct = 1x, via temp file = 2x, re-encode = temp file + final copy plus headroom for a bigger result.
+     */
+    fun checkSpace(ctx: Context, clips: List<Clip>, viaCache: Boolean, reencode: Boolean = false) {
+        val factor = if (reencode) 2.3 else if (viaCache) 2.0 else 1.0
+        val need = (clips.sumOf { it.size } * factor * 1.05).toLong() + (32L shl 20)
+        val shared = runCatching { StatFs(Environment.getExternalStorageDirectory().path).availableBytes }.getOrDefault(Long.MAX_VALUE)
+        val own = runCatching { ctx.filesDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+        val free = minOf(shared, own)
+        if (free < need) error(
+            "Not enough free storage on this phone. About ${bytes(need)} is needed but only ${bytes(free)} is available. " +
+                "Free up some space (delete unused videos or apps) and try again."
+        )
     }
 
     private fun mux(ctx: Context, clips: List<Clip>, mx: MediaMuxer, onProgress: (Float) -> Unit, scale: Float) {
