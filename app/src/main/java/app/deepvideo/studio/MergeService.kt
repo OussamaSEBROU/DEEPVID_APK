@@ -30,6 +30,8 @@ class MergeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val uris = intent?.getStringArrayListExtra("uris")?.map { Uri.parse(it) }
+        val reencode = intent?.getStringExtra("mode") == "reencode"
+        val look = intent?.getStringExtra("look") ?: "none"
         if (uris.isNullOrEmpty() || Jobs.state.value is JobState.Running) {
             stopSelf()
             return START_NOT_STICKY
@@ -62,7 +64,7 @@ class MergeService : Service() {
                 val clips = uris.mapIndexed { i, u ->
                     Engine.probe(this, u) ?: error("Video ${i + 1} could not be read. Add it again and retry.")
                 }
-                if (clips.map { it.signature }.distinct().size > 1) error("Clips must share the same codec and resolution")
+                if (!reencode && clips.map { it.signature }.distinct().size > 1) error("Clips must share the same codec and resolution")
                 var last = 0L
                 val report: (Float) -> Unit = { p ->
                     Jobs.state.value = JobState.Running(p)
@@ -77,12 +79,14 @@ class MergeService : Service() {
                 var failure: Throwable? = null
                 for (attempt in 0..1) {
                     try {
-                        out = Engine.merge(this, clips, attempt == 1, report)
+                        out = if (reencode) Reencode.run(this, clips, look, report)
+                        else Engine.merge(this, clips, attempt == 1, report)
                         break
                     } catch (e: InterruptedException) {
                         throw e
                     } catch (e: Throwable) {
                         failure = e
+                        if (reencode) break
                     }
                 }
                 val result = out ?: throw (failure ?: IllegalStateException("Processing failed"))
