@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,7 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 sealed interface JobState {
     data object Idle : JobState
     data class Running(val progress: Float) : JobState
-    data class Done(val uri: Uri, val durationUs: Long, val size: Long) : JobState
+    data class Done(val uri: Uri, val name: String, val durationUs: Long, val size: Long) : JobState
     data class Failed(val message: String) : JobState
 }
 
@@ -43,15 +44,27 @@ class MergeService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, 0, false)
-        ServiceCompat.startForeground(this, 1, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        try {
+            ServiceCompat.startForeground(this, 1, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } catch (e: Throwable) {
+            Jobs.state.value = JobState.Failed("Android did not allow background processing. Open the app and try again.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        Engine.cancelled = false
         Jobs.state.value = JobState.Running(0f)
+        val wake = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "deepvideo:merge")
+        wake.acquire(2 * 60 * 60 * 1000L)
 
         Thread {
             try {
-                val clips = uris.map { Engine.probe(this, it) ?: error("A selected video could not be read") }
+                val clips = uris.mapIndexed { i, u ->
+                    Engine.probe(this, u) ?: error("Video ${i + 1} could not be read. Add it again and retry.")
+                }
                 if (clips.map { it.signature }.distinct().size > 1) error("Clips must share the same codec and resolution")
                 var last = 0L
-                val out = Engine.merge(this, clips) { p ->
+                val report: (Float) -> Unit = { p ->
                     Jobs.state.value = JobState.Running(p)
                     val now = System.currentTimeMillis()
                     if (now - last > 500) {
@@ -60,26 +73,41 @@ class MergeService : Service() {
                         nm.notify(1, builder.build())
                     }
                 }
-                val res = Engine.probe(this, out)
-                Jobs.state.value = JobState.Done(out, res?.durationUs ?: 0L, res?.size ?: 0L)
-                val open = PendingIntent.getActivity(
-                    this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
-                )
+                var out: Uri? = null
+                var failure: Throwable? = null
+                for (attempt in 0..1) {
+                    try {
+                        out = Engine.merge(this, clips, attempt == 1, report)
+                        break
+                    } catch (e: InterruptedException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        failure = e
+                    }
+                }
+                val result = out ?: throw (failure ?: IllegalStateException("Processing failed"))
+                val info = Engine.probe(this, result)
+                val name = info?.name ?: "DeepVideo.mp4"
+                Jobs.state.value = JobState.Done(result, name, info?.durationUs ?: 0L, info?.size ?: 0L)
+                val view = Intent(Intent.ACTION_VIEW).setDataAndType(result, "video/mp4")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val open = PendingIntent.getActivity(this, 0, view, PendingIntent.FLAG_IMMUTABLE)
                 nm.notify(
                     2,
                     NotificationCompat.Builder(this, "done")
                         .setSmallIcon(R.drawable.ic_fg)
-                        .setContentTitle("DeepVideo")
-                        .setContentText("Your video is ready in Movies/DeepVideo")
+                        .setContentTitle("Your video is ready")
+                        .setContentText("Saved to Movies/DeepVideo/$name")
+                        .setStyle(NotificationCompat.BigTextStyle().bigText("Saved to Movies/DeepVideo/$name"))
                         .setContentIntent(open)
                         .setAutoCancel(true)
                         .build()
                 )
             } catch (e: Throwable) {
-                Jobs.state.value = JobState.Failed(
-                    if (e is InterruptedException) "Cancelled" else e.message ?: "Processing failed"
-                )
+                val detail = e.message ?: "Processing failed"
+                Jobs.state.value = JobState.Failed(if (e is InterruptedException) "Cancelled" else detail)
             } finally {
+                if (wake.isHeld) wake.release()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
