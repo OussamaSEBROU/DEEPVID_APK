@@ -19,12 +19,14 @@ import androidx.media3.effect.Presentation
 import androidx.media3.effect.RgbAdjustment
 import androidx.media3.effect.RgbFilter
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.VideoEncoderSettings
 import androidx.media3.transformer.Transformer
 import java.io.File
 import java.text.SimpleDateFormat
@@ -85,7 +87,10 @@ object Reencode {
         val sequence = EditedMediaItemSequence(items)
         val composition = Composition.Builder(sequence).build()
 
-        val tmp = File(ctx.cacheDir, "reencode-${System.nanoTime()}.mp4")
+        // filesDir, not cacheDir: Android may purge cacheDir at any moment when storage runs low, which deleted
+        // the finished file before it was copied out (ENOENT). Leftovers from killed runs are removed first.
+        ctx.filesDir.listFiles { f -> f.name.startsWith("reencode-") || f.name.startsWith("merge-") }?.forEach { it.delete() }
+        val tmp = File(ctx.filesDir, "reencode-${System.nanoTime()}.mp4")
         val main = Handler(Looper.getMainLooper())
         val latch = CountDownLatch(1)
         val finished = AtomicBoolean(false)
@@ -95,7 +100,17 @@ object Reencode {
         // Transformer must be created, started, queried and cancelled on one looper thread (main).
         main.post {
             try {
+                // Offline transcode: let the hardware encoder run as fast as it can instead of real-time pacing.
+                val fastEncoder = DefaultEncoderFactory.Builder(ctx)
+                    .setRequestedVideoEncoderSettings(
+                        VideoEncoderSettings.DEFAULT.buildUpon()
+                            .setEncoderPerformanceParameters(Short.MAX_VALUE.toInt(), 1)
+                            .build()
+                    )
+                    .setEnableFallback(true)
+                    .build()
                 val t = Transformer.Builder(ctx)
+                    .setEncoderFactory(fastEncoder)
                     .setVideoMimeType(MimeTypes.VIDEO_H264)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .addListener(object : Transformer.Listener {
@@ -153,7 +168,7 @@ object Reencode {
                 val sink = resolver.openOutputStream(out) ?: error("Cannot open the output file")
                 tmp.inputStream().use { input ->
                     sink.use { o ->
-                        val b = ByteArray(1 shl 20)
+                        val b = ByteArray(8 shl 20)
                         while (true) {
                             if (Engine.cancelled) throw InterruptedException("Cancelled")
                             val r = input.read(b)
