@@ -12,6 +12,8 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 sealed interface JobState {
     data object Idle : JobState
@@ -26,16 +28,14 @@ object Jobs {
 
 class MergeService : Service() {
 
+    override fun onCreate() {
+        super.onCreate()
+        CrashLog.install(this)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val uris = intent?.getStringArrayListExtra("uris")?.map { Uri.parse(it) }
-        val reencode = intent?.getStringExtra("mode") == "reencode"
-        val look = intent?.getStringExtra("look") ?: "none"
-        if (uris.isNullOrEmpty() || Jobs.state.value is JobState.Running) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("work", "Processing", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel("done", "Completed", NotificationManager.IMPORTANCE_DEFAULT))
@@ -46,32 +46,54 @@ class MergeService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, 0, false)
-        try {
+
+        // Android contract: every startForegroundService() must be answered by startForeground()
+        // before anything else, on every code path. Skipping it kills the whole app.
+        val promoted = runCatching {
             ServiceCompat.startForeground(this, 1, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } catch (e: Throwable) {
+        }.recoverCatching {
+            startForeground(1, builder.build())
+        }.onFailure { CrashLog.record(this, "startForeground failed", it) }.isSuccess
+
+        if (!promoted) {
             Jobs.state.value = JobState.Failed("Android did not allow background processing. Open the app and try again.")
             stopSelf()
             return START_NOT_STICKY
         }
+
+        // A job is already running (for example a double tap): keep it alive, ignore the duplicate request.
+        if (Jobs.state.value is JobState.Running) return START_NOT_STICKY
+
+        val uris = intent?.getStringArrayListExtra("uris")?.map { Uri.parse(it) }
+        val reencode = intent?.getStringExtra("mode") == "reencode"
+        val look = intent?.getStringExtra("look") ?: "none"
+        if (uris.isNullOrEmpty()) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         Engine.cancelled = false
         Jobs.state.value = JobState.Running(0f)
         val wake = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "deepvideo:merge")
         wake.acquire(2 * 60 * 60 * 1000L)
 
-        Thread {
+        thread(name = "deepvideo-merge") {
+            val closed = AtomicBoolean(false)
             try {
                 val clips = uris.mapIndexed { i, u ->
                     Engine.probe(this, u) ?: error("Video ${i + 1} could not be read. Add it again and retry.")
                 }
                 if (!reencode && clips.map { it.signature }.distinct().size > 1) error("Clips must share the same codec and resolution")
                 var last = 0L
-                val report: (Float) -> Unit = { p ->
+                val report: (Float) -> Unit = report@{ p ->
+                    if (closed.get()) return@report
                     Jobs.state.value = JobState.Running(p)
                     val now = System.currentTimeMillis()
                     if (now - last > 500) {
                         last = now
-                        builder.setProgress(100, (p * 100).toInt(), false)
+                        builder.setProgress(100, (p * 100).toInt().coerceIn(0, 100), false)
                         nm.notify(1, builder.build())
                     }
                 }
@@ -92,6 +114,7 @@ class MergeService : Service() {
                 val result = out ?: throw (failure ?: IllegalStateException("Processing failed"))
                 val info = Engine.probe(this, result)
                 val name = info?.name ?: "DeepVideo.mp4"
+                closed.set(true)
                 Jobs.state.value = JobState.Done(result, name, info?.durationUs ?: 0L, info?.size ?: 0L)
                 val view = Intent(Intent.ACTION_VIEW).setDataAndType(result, "video/mp4")
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -108,6 +131,8 @@ class MergeService : Service() {
                         .build()
                 )
             } catch (e: Throwable) {
+                closed.set(true)
+                if (e !is InterruptedException) CrashLog.record(this, "Merge failed (${if (reencode) "re-encode" else "lossless"})", e)
                 val detail = e.message ?: "Processing failed"
                 Jobs.state.value = JobState.Failed(if (e is InterruptedException) "Cancelled" else detail)
             } finally {
@@ -115,7 +140,7 @@ class MergeService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
-        }.start()
+        }
         return START_NOT_STICKY
     }
 }
