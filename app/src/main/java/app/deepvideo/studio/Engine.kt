@@ -107,7 +107,7 @@ object Engine {
                     mux(ctx, clips, MediaMuxer(it.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4), onProgress, 1f)
                 }
             } else {
-                val f = File(ctx.cacheDir, "merge-${System.nanoTime()}.mp4")
+                val f = File(ctx.filesDir, "merge-${System.nanoTime()}.mp4")
                 tmp = f
                 mux(ctx, clips, MediaMuxer(f.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4), onProgress, 0.9f)
                 val total = f.length().coerceAtLeast(1L)
@@ -115,7 +115,7 @@ object Engine {
                 val sink = resolver.openOutputStream(out) ?: error("Cannot open the output file")
                 f.inputStream().use { input ->
                     sink.use { o ->
-                        val b = ByteArray(1 shl 20)
+                        val b = ByteArray(8 shl 20)
                         while (true) {
                             if (cancelled) throw InterruptedException("Cancelled")
                             val r = input.read(b)
