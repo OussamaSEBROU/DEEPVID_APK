@@ -1,123 +1,123 @@
 package app.deepvideo.studio
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import android.app.Activity
+import android.content.ContentUris
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
-object Dv {
-    val Ink = Color(0xFF07080D)
-    val Panel = Color(0xFF10121B)
-    val Line = Color(0xFF232738)
-    val Accent = Color(0xFF6C7BFF)
-    val Text = Color(0xFFE8EAF3)
-    val Muted = Color(0xFF8B90A8)
-    val Ok = Color(0xFF3DDC97)
-    val Warn = Color(0xFFF5B84B)
-    val Bad = Color(0xFFFF5D73)
-    val Shape = RoundedCornerShape(14.dp)
+const val SUPPORT_EMAIL = "oussamsabrou031@gmail.com"
+
+object Prefs {
+    private fun sp(c: Context) = c.getSharedPreferences("dv", Context.MODE_PRIVATE)
+    fun zen(c: Context): Boolean = sp(c).getBoolean("zen", false)
+    fun setZen(c: Context, v: Boolean) = sp(c).edit().putBoolean("zen", v).apply()
 }
 
-object DvType {
-    val display = TextStyle(fontSize = 52.sp, fontWeight = FontWeight.Bold, color = Dv.Text)
-    val h1 = TextStyle(fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Dv.Text)
-    val h2 = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Dv.Text)
-    val body = TextStyle(fontSize = 15.sp, color = Dv.Text)
-    val caption = TextStyle(fontSize = 13.sp, color = Dv.Muted)
-    val label = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Dv.Muted, letterSpacing = 1.2.sp)
+fun dur(us: Long): String {
+    val ms = us / 1000
+    return String.format(Locale.US, "%02d:%02d:%02d.%03d", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000)
 }
 
-@Composable
-fun DvTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = Dv.Accent,
-            onPrimary = Color.White,
-            background = Dv.Ink,
-            surface = Dv.Panel,
-            onSurface = Dv.Text,
-            onBackground = Dv.Text,
-            outline = Dv.Line
-        ),
-        content = content
-    )
+fun bytes(b: Long): String =
+    if (b >= 1_000_000_000L) String.format(Locale.US, "%.2f GB", b / 1e9) else String.format(Locale.US, "%.1f MB", b / 1e6)
+
+fun appVersion(ctx: Context): String =
+    runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "" }.getOrDefault("")
+
+tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
-@Composable
-fun DvCard(modifier: Modifier = Modifier, border: Color = Dv.Line, content: @Composable ColumnScope.() -> Unit) {
-    Surface(modifier = modifier, shape = Dv.Shape, color = Dv.Panel, border = BorderStroke(1.dp, border)) {
-        Column(content = content)
+fun openVideo(ctx: Context, uri: Uri) {
+    runCatching {
+        ctx.startActivity(
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/mp4")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
     }
 }
 
-@Composable
-fun PrimaryButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
-    Button(
-        onClick = onClick,
-        modifier = modifier.height(54.dp),
-        enabled = enabled,
-        shape = Dv.Shape,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = Dv.Accent,
-            contentColor = Color.White,
-            disabledContainerColor = Dv.Accent.copy(alpha = 0.35f),
-            disabledContentColor = Color.White.copy(alpha = 0.6f)
-        )
-    ) { Text(text, fontSize = 16.sp, fontWeight = FontWeight.Medium) }
+fun shareVideo(ctx: Context, uri: Uri) {
+    runCatching {
+        val send = Intent(Intent.ACTION_SEND).setType("video/mp4")
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        ctx.startActivity(Intent.createChooser(send, "Share video").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
 }
 
-@Composable
-fun GhostButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
-    OutlinedButton(
-        onClick = onClick,
-        modifier = modifier.height(46.dp),
-        enabled = enabled,
-        shape = Dv.Shape,
-        border = BorderStroke(1.dp, Dv.Line)
-    ) { Text(text, color = if (enabled) Dv.Text else Dv.Muted, fontSize = 14.sp) }
+fun contactSupport(ctx: Context): Boolean {
+    val stamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date())
+    val body = """
+        Hello DeepVideo Support Team,
+
+        I am writing to request assistance with the following matter.
+
+        ----------------------------------------
+        Full name:
+        Email address:
+        Request type (Technical issue / Question / Feedback / Partnership):
+
+        Description:
+        [Please describe your request in as much detail as possible]
+
+        Steps to reproduce (if reporting an issue):
+        1.
+        2.
+        3.
+        ----------------------------------------
+
+        Technical details:
+        App: DeepVideo ${appVersion(ctx)}
+        Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})
+        Device: ${Build.MANUFACTURER} ${Build.MODEL}
+        Date: $stamp
+
+        Thank you for your time. I look forward to your reply.
+
+        Kind regards,
+        [Your name]
+    """.trimIndent()
+    val intent = Intent(Intent.ACTION_SENDTO).apply {
+        data = Uri.parse("mailto:")
+        putExtra(Intent.EXTRA_EMAIL, arrayOf(SUPPORT_EMAIL))
+        putExtra(Intent.EXTRA_SUBJECT, "[DeepVideo Support] Request for assistance")
+        putExtra(Intent.EXTRA_TEXT, body)
+    }
+    return runCatching { ctx.startActivity(intent) }.isSuccess
 }
 
-@Composable
-fun Logo(size: Dp) {
-    Box(Modifier.size(size).clip(RoundedCornerShape(size / 3.4f)).background(Dv.Accent), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(size)) {
-            val p = Path().apply {
-                moveTo(this@Canvas.size.width * 0.40f, this@Canvas.size.height * 0.30f)
-                lineTo(this@Canvas.size.width * 0.72f, this@Canvas.size.height * 0.50f)
-                lineTo(this@Canvas.size.width * 0.40f, this@Canvas.size.height * 0.70f)
-                close()
+data class Export(val uri: Uri, val name: String, val size: Long, val durationMs: Long, val added: Long)
+
+fun loadExports(ctx: Context): List<Export> {
+    val out = mutableListOf<Export>()
+    val base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    val cols = arrayOf(
+        MediaStore.Video.Media._ID,
+        MediaStore.Video.Media.DISPLAY_NAME,
+        MediaStore.Video.Media.SIZE,
+        MediaStore.Video.Media.DURATION,
+        MediaStore.Video.Media.DATE_ADDED
+    )
+    runCatching {
+        ctx.contentResolver.query(
+            base, cols, "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?", arrayOf("Movies/DeepVideo/%"),
+            "${MediaStore.Video.Media.DATE_ADDED} DESC"
+        )?.use { c ->
+            while (c.moveToNext()) {
+                out.add(Export(ContentUris.withAppendedId(base, c.getLong(0)), c.getString(1) ?: "video", c.getLong(2), c.getLong(3), c.getLong(4)))
             }
-            drawPath(p, Color.White)
         }
     }
-}
-
-@Composable
-fun MenuIcon() {
-    Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(5.dp)) {
-        repeat(3) { Box(Modifier.size(width = 20.dp, height = 2.dp).background(Dv.Text, RoundedCornerShape(1.dp))) }
-    }
+    return out
 }
