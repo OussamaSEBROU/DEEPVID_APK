@@ -69,6 +69,7 @@ object Reencode {
     }
 
     fun run(ctx: Context, clips: List<Clip>, lookKey: String, onProgress: (Float) -> Unit): Uri {
+        Engine.checkSpace(ctx, clips, viaCache = true, reencode = true)
         // Target frame = the clip with the most pixels, so the best clip never loses resolution.
         val ref = clips.maxByOrNull { it.width.toLong() * it.height } ?: clips.first()
         val turned = ref.rotation == 90 || ref.rotation == 270
