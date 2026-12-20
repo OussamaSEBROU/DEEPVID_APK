@@ -270,6 +270,12 @@ object Engine {
         }
     }
 
+    /** Free-space guard for Reencode: a temporary file plus the final copy, and re-encoding can enlarge the data. */
+    fun checkSpace(ctx: Context, clips: List<Clip>, viaCache: Boolean, reencode: Boolean) {
+        val base = clips.sumOf { it.size }
+        checkSpace(if (reencode) base + base / 2 else base, viaCache)
+    }
+
     private fun checkSpace(bytesNeeded: Long, viaCache: Boolean) {
         val factor = if (viaCache) 2.0 else 1.0
         val need = (bytesNeeded * factor * 1.05).toLong() + (16L shl 20)
