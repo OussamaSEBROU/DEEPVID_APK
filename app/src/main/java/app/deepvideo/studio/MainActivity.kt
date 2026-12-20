@@ -1,5 +1,8 @@
 package app.deepvideo.studio
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
@@ -13,6 +16,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -20,7 +25,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -29,6 +36,7 @@ import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,9 +49,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -54,6 +64,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -73,6 +84,8 @@ private fun Root() {
     var ack by remember { mutableStateOf<Uri?>(null) }
     val job by Jobs.state.collectAsState()
     val j = job
+
+    DiagnosticsDialog()
 
     val zenRunning = zen && j is JobState.Running
     val zenVisible = zenRunning || (zen && j is JobState.Done && ack != j.uri)
@@ -136,6 +149,51 @@ private fun Root() {
             )
         }
     }
+}
+
+@Composable
+private fun DiagnosticsDialog() {
+    val ctx = LocalContext.current
+    var report by remember { mutableStateOf(CrashLog.read(ctx)) }
+    val text = report ?: return
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = Dv.Panel,
+        titleContentColor = Dv.Text,
+        textContentColor = Dv.Muted,
+        shape = Dv.Shape,
+        title = { Text("Diagnostic report", style = DvType.h2) },
+        text = {
+            Column {
+                Text("DeepVideo recorded an error. Copy or share this report with the developer.", style = DvType.caption)
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.fillMaxWidth().heightIn(max = 300.dp).clip(RoundedCornerShape(10.dp)).background(Dv.Ink)) {
+                    Text(
+                        text, color = Dv.Text, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.verticalScroll(rememberScrollState()).padding(10.dp)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row {
+                TextButton(onClick = {
+                    ctx.getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("DeepVideo report", text))
+                    Toast.makeText(ctx, "Report copied", Toast.LENGTH_SHORT).show()
+                }) { Text("Copy", color = Dv.Accent) }
+                TextButton(onClick = {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_SUBJECT, "DeepVideo diagnostic report")
+                        .putExtra(Intent.EXTRA_TEXT, text)
+                    runCatching { ctx.startActivity(Intent.createChooser(send, "Share report")) }
+                }) { Text("Share", color = Dv.Accent) }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { CrashLog.clear(ctx); report = null }) { Text("Clear", color = Dv.Muted) }
+        }
+    )
 }
 
 @Composable
