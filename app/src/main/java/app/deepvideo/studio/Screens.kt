@@ -16,6 +16,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,6 +49,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -201,6 +204,8 @@ fun MergeScreen(onMenu: () -> Unit, onLibrary: () -> Unit) {
     val clips = remember { mutableStateListOf<Clip>() }
     val job by Jobs.state.collectAsState()
     var skipped by remember { mutableStateOf(0) }
+    var look by rememberSaveable { mutableStateOf("none") }
+    var confirm by remember { mutableStateOf(false) }
 
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     LaunchedEffect(Unit) {
@@ -222,6 +227,48 @@ fun MergeScreen(onMenu: () -> Unit, onLibrary: () -> Unit) {
     val sameStream = clips.map { it.csd }.distinct().size <= 1
     val j = job
     val running = j is JobState.Running
+
+    val startMerge: (Boolean) -> Unit = { reencode ->
+        runCatching {
+            ctx.startForegroundService(
+                Intent(ctx, MergeService::class.java).putExtra("op", "merge")
+                    .putExtra("mode", if (reencode) "reencode" else "lossless")
+                    .putExtra("look", look)
+                    .putStringArrayListExtra("uris", ArrayList(clips.map { it.uri.toString() }))
+            )
+        }.onFailure { Jobs.state.value = JobState.Failed("Could not start processing. Please try again.") }
+    }
+
+    if (confirm && clips.isNotEmpty()) {
+        val f = clips.maxByOrNull { it.width.toLong() * it.height } ?: clips.first()
+        val turned = f.rotation == 90 || f.rotation == 270
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            containerColor = Dv.Panel,
+            titleContentColor = Dv.Text,
+            textContentColor = Dv.Muted,
+            shape = Dv.Shape,
+            title = { Text("These videos are different", style = DvType.h2) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    formatGroups(clips).forEach { Text(it, style = DvType.body.copy(fontSize = 13.sp)) }
+                    Text(
+                        "To merge them, DeepVideo will re-encode every clip to match the largest one " +
+                            "(${if (turned) f.height else f.width}×${if (turned) f.width else f.height}). " +
+                            "This takes longer and is no longer lossless.",
+                        style = DvType.caption.copy(fontSize = 14.sp), modifier = Modifier.padding(top = 6.dp)
+                    )
+                    Text("Do you want to merge them anyway?", style = DvType.body.copy(fontSize = 14.sp))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { confirm = false; startMerge(true) }) { Text("Merge anyway", color = Dv.Accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirm = false }) { Text("Cancel", color = Dv.Muted) }
+            }
+        )
+    }
 
     Column(Modifier.fillMaxSize()) {
         TopBar("Merge", onMenu)
@@ -262,7 +309,7 @@ fun MergeScreen(onMenu: () -> Unit, onLibrary: () -> Unit) {
                         Text("Total length", style = DvType.caption.copy(fontSize = 12.sp), modifier = Modifier.padding(top = 6.dp))
                         Text(dur(clips.sumOf { it.durationUs }), style = DvType.h1.copy(fontSize = 22.sp))
                         if (!compatible) Text(
-                            "These clips use different codecs or resolutions. Lossless merge needs identical formats.",
+                            "These clips use different formats. You will be asked to confirm before they are merged.",
                             style = DvType.caption.copy(color = Dv.Warn), modifier = Modifier.padding(top = 8.dp)
                         ) else if (!sameStream) Text(
                             "These clips were encoded with different settings. The joint may show a brief glitch.",
@@ -270,6 +317,14 @@ fun MergeScreen(onMenu: () -> Unit, onLibrary: () -> Unit) {
                         )
                     }
                 }
+            }
+
+            if (clips.isNotEmpty() && !running) {
+                Text("LOOK", style = DvType.label, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LOOKS.forEach { (key, label) -> LookChip(label, look == key) { look = key } }
+                }
+                if (look != "none") Text("Looks re-encode the video: slower, not lossless.", style = DvType.caption, modifier = Modifier.padding(top = 6.dp))
             }
 
             Spacer(Modifier.height(12.dp))
@@ -282,18 +337,46 @@ fun MergeScreen(onMenu: () -> Unit, onLibrary: () -> Unit) {
                 JobState.Idle -> {}
             }
             Spacer(Modifier.height(10.dp))
-            PrimaryButton("Merge videos", Modifier.fillMaxWidth(), enabled = clips.size >= 2 && compatible && !running) {
-                runCatching {
-                    ctx.startForegroundService(
-                        Intent(ctx, MergeService::class.java).putExtra("op", "merge")
-                            .putStringArrayListExtra("uris", ArrayList(clips.map { it.uri.toString() }))
-                    )
-                }.onFailure { Jobs.state.value = JobState.Failed("Could not start processing. Please try again.") }
+            PrimaryButton(
+                if (compatible) "Merge videos" else "Review & merge",
+                Modifier.fillMaxWidth(),
+                enabled = clips.size >= 2 && !running
+            ) {
+                if (!compatible) confirm = true else startMerge(look != "none")
             }
             Spacer(Modifier.height(14.dp))
         }
     }
 }
+
+@Composable
+private fun LookChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.clip(RoundedCornerShape(10.dp))
+            .background(if (selected) Dv.Accent.copy(alpha = 0.16f) else Dv.Panel)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 9.dp)
+    ) {
+        Text(label, style = DvType.body.copy(fontSize = 13.sp, color = if (selected) Dv.Text else Dv.Muted))
+    }
+}
+
+private fun formatName(sig: String): String {
+    val p = sig.split("|")
+    val codec = p.getOrNull(0)?.substringAfter('/')?.uppercase() ?: "?"
+    val w = p.getOrNull(1)?.toIntOrNull() ?: 0
+    val h = p.getOrNull(2)?.toIntOrNull() ?: 0
+    val rot = p.getOrNull(3)?.toIntOrNull() ?: 0
+    val turned = rot == 90 || rot == 270
+    val audio = p.getOrNull(4)?.takeIf { it != "null" }?.substringAfter('/')?.uppercase()
+    val hz = p.getOrNull(5) ?: ""
+    return "$codec · ${if (turned) h else w}×${if (turned) w else h} · " + (if (audio == null) "no audio" else "$audio $hz Hz")
+}
+
+private fun formatGroups(clips: List<Clip>): List<String> =
+    clips.withIndex()
+        .groupBy({ it.value.signature }, { it.index + 1 })
+        .map { (sig, idx) -> "Clip ${idx.joinToString(", ")}: ${formatName(sig)}" }
 
 @Composable
 fun SmallBtn(label: String, enabled: Boolean, onClick: () -> Unit) {
