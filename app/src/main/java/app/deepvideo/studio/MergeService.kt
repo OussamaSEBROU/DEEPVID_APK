@@ -12,6 +12,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface JobState {
     data object Idle : JobState
@@ -25,6 +26,11 @@ object Jobs {
 }
 
 class MergeService : Service() {
+
+    override fun onCreate() {
+        super.onCreate()
+        CrashLog.install(this)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -43,12 +49,7 @@ class MergeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val extras = intent
-        if (extras == null || Jobs.state.value is JobState.Running) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        val op = extras.getStringExtra("op") ?: "merge"
+        val op = intent?.getStringExtra("op") ?: "merge"
         val label = if (op == "trim") "Trimming video" else "Merging videos"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("work", "Processing", NotificationManager.IMPORTANCE_LOW))
@@ -60,22 +61,37 @@ class MergeService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, 0, false)
-        try {
+        // Android contract: every startForegroundService() must be answered by startForeground() first,
+        // on every code path. Returning or stopping before that kills the whole app.
+        val promoted = runCatching {
             ServiceCompat.startForeground(this, 1, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } catch (e: Throwable) {
+        }.recoverCatching {
+            startForeground(1, builder.build())
+        }.onFailure { CrashLog.record(this, "startForeground failed", it) }.isSuccess
+        if (!promoted) {
             Jobs.state.value = JobState.Failed("Android did not allow background processing. Open the app and try again.")
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // A job is already running (for example a double tap): keep it alive and ignore the duplicate request.
+        if (Jobs.state.value is JobState.Running) return START_NOT_STICKY
+        val extras: Intent = intent
         Engine.cancelled = false
         Jobs.state.value = JobState.Running(0f, label)
         val wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "deepvideo:work")
         wake.acquire(2 * 60 * 60 * 1000L)
 
         Thread {
+            val closed = AtomicBoolean(false)
             try {
                 var last = 0L
-                val report: (Float) -> Unit = { p ->
+                val report: (Float) -> Unit = report@{ p ->
+                    if (closed.get()) return@report
                     Jobs.state.value = JobState.Running(p, label)
                     val now = System.currentTimeMillis()
                     if (now - last > 500) {
@@ -106,11 +122,17 @@ class MergeService : Service() {
                     val clips = uris.mapIndexed { i, u ->
                         Engine.probe(this, u) ?: error("Video ${i + 1} could not be read. Add it again and retry.")
                     }
-                    if (clips.map { it.signature }.distinct().size > 1) error("Clips must share the same codec and resolution")
-                    listOf(retrying { viaCache -> Engine.merge(this, clips, viaCache, report) })
+                    val reencode = extras.getStringExtra("mode") == "reencode"
+                    val look = extras.getStringExtra("look") ?: "none"
+                    if (!reencode && clips.map { it.signature }.distinct().size > 1) error("Clips must share the same codec and resolution")
+                    listOf(
+                        if (reencode) Reencode.run(this, clips, look, report)
+                        else retrying { viaCache -> Engine.merge(this, clips, viaCache, report) }
+                    )
                 }
                 val infos = outs.mapNotNull { Engine.probe(this, it) }
                 val name = if (outs.size == 1) infos.firstOrNull()?.name ?: "DeepVideo.mp4" else "${outs.size} files"
+                closed.set(true)
                 Jobs.state.value = JobState.Done(outs[0], name, infos.sumOf { it.durationUs }, infos.sumOf { it.size }, outs.size)
                 val target = if (outs.size == 1) {
                     Intent(Intent.ACTION_VIEW).setDataAndType(outs[0], "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -130,6 +152,8 @@ class MergeService : Service() {
                         .build()
                 )
             } catch (e: Throwable) {
+                closed.set(true)
+                if (e !is InterruptedException) CrashLog.record(this, "Job failed ($op)", e)
                 Jobs.state.value = JobState.Failed(if (e is InterruptedException) "Cancelled" else e.message ?: "Processing failed")
             } finally {
                 if (wake.isHeld) wake.release()
