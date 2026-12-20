@@ -106,7 +106,25 @@ object Engine {
         }
     }
 
+    private val kfLock = Any()
+    private var kfUri: Uri? = null
+    private var kfData = LongArray(0)
+
+    /** True when the keyframe index of this video was already built in this session (no second scan needed). */
+    fun hasKeyframes(uri: Uri): Boolean = synchronized(kfLock) { kfUri == uri && kfData.isNotEmpty() }
+
+    /**
+     * Keyframe index of the first video track. Scanning a long video is slow, and the editor already scans it
+     * when the file is opened, so the result is kept for the export instead of scanning the same file twice.
+     */
     fun keyframes(ctx: Context, uri: Uri): LongArray {
+        synchronized(kfLock) { if (kfUri == uri && kfData.isNotEmpty()) return kfData }
+        val scanned = scanKeyframes(ctx, uri)
+        if (scanned.isNotEmpty()) synchronized(kfLock) { kfUri = uri; kfData = scanned }
+        return scanned
+    }
+
+    private fun scanKeyframes(ctx: Context, uri: Uri): LongArray {
         val ex = MediaExtractor()
         val list = ArrayList<Long>()
         try {
@@ -166,6 +184,7 @@ object Engine {
     }
 
     fun trim(ctx: Context, s: TrimSpec, viaCache: Boolean, onProgress: (Float) -> Unit): List<Uri> {
+        if (!hasKeyframes(s.uri)) Jobs.state.value = JobState.Running(0f, "Analyzing video")
         val kf = keyframes(ctx, s.uri)
         if (kf.isEmpty()) error("This video has no keyframe index, so it cannot be cut without re-encoding")
         val cuts = s.ranges.map { snap(kf, it[0], s.snap) to minOf(it[1], s.durationUs) }
